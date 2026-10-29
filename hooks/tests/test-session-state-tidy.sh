@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# Tests for session-state-tidy.py and the read/stop hooks, on a throwaway HOME.
+# Usage: bash hooks/tests/test-session-state-tidy.sh [copy-of-real-file ...]
+# Never touches ~/.claude. Exit 1 on the first failed check.
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+T=$(mktemp -d /tmp/ss-tidy-test.XXXXXX)
+export HOME="$T/home"
+mkdir -p "$HOME/.claude/hooks" "$HOME/.claude/session-state"
+cp "$here/session-state-tidy.py" "$here/session-state-read.sh" "$here/session-state-stop.sh" "$HOME/.claude/hooks/"
+pass=0; fail=0
+ok()   { pass=$((pass+1)); echo "  ok   $1"; }
+bad()  { fail=$((fail+1)); echo "  FAIL $1"; exit 1; }
+tidy="$HOME/.claude/hooks/session-state-tidy.py"
+
+# a throwaway git repo so the hooks find a project
+repo="$T/repo"; mkdir -p "$repo"; git -C "$repo" init -q
+repo=$(cd "$repo" && pwd -P)   # macOS /tmp is a symlink; git reports the real path
+slug=$(printf '%s' "$repo" | sed 's#^/##; s#/#-#g')
+sf="$HOME/.claude/session-state/${slug}.md"
+
+echo "# 1. real-file copies: view is small, rotate loses nothing, rotate is idempotent"
+for src in "$@"; do
+  cp "$src" "$T/real.md"
+  v=$(python3 -I "$tidy" --view --project /x "$T/real.md")
+  [ "${#v}" -le 16200 ] || bad "view too big: ${#v} chars for $src"
+  printf '%s' "$v" | grep -q '^## Next' || bad "view lacks ## Next"
+  printf '%s' "$v" | grep -q '^## Last done' || bad "view lacks ## Last done"
+  ok "view of $(basename "$src") is ${#v} chars"
+  before=$(wc -c <"$T/real.md")
+  python3 -I "$tidy" --rotate --project /x "$T/real.md" || bad "rotate exit"
+  after=$(wc -c <"$T/real.md")
+  [ "$after" -lt 24576 ] || bad "rotated file still $after bytes"
+  [ -f "$T/archive/real.md" ] || bad "no archive written"
+  ok "rotate $(basename "$src"): $before -> $after bytes, archive $(wc -c <"$T/archive/real.md") bytes"
+  # no data loss: EVERY non-blank source line that is not a heading, '---' or
+  # 'updated:' line must survive (first 60 chars) in the new file plus the archive
+  python3 -I - "$src" "$T/real.md" "$T/archive/real.md" <<'EOF' || bad "data loss check"
+import sys,re
+src,new,arc=[open(p,encoding='utf-8',errors='replace').read() for p in sys.argv[1:4]]
+hay=re.sub(r'\s+',' ',new+arc)
+missing=0;total=0
+for ln in src.splitlines():
+    s=ln.strip()
+    if not s or s=='---' or s.startswith(('#','updated:')): continue
+    for k in ('Last done:','In flight:','Next:','Blockers:'):
+        if s.startswith(k): s=s[len(k):].strip()
+    key=re.sub(r'\s+',' ',s.lstrip('- ').strip('*').strip())[:60]
+    if len(key)<4: continue
+    total+=1
+    if key not in hay: missing+=1; print('   missing:',key)
+print(f'   checked {total} lines, missing {missing}')
+sys.exit(1 if missing else 0)
+EOF
+  ok "no line lost from $(basename "$src")"
+  cp "$T/real.md" "$T/real.1.md"
+  python3 -I "$tidy" --rotate --project /x "$T/real.md"
+  cmp -s "$T/real.md" "$T/real.1.md" || bad "second rotate changed the file"
+  ok "rotate is idempotent"
+  rm -rf "$T/archive"
+done
+
+echo "# 2. a small canonical file is left alone by rotate; view equals it (minus nothing)"
+cat > "$sf" <<EOF
+---
+updated: 2026-10-29T09:00:00Z
+project: $repo
+---
+
+## In flight
+- thing A
+
+## Next
+- do B
+
+## Blockers
+None.
+
+## Last done (newest 10; older entries in archive/${slug}.md)
+- **2026-10-29 08:00 — did A**
+- **2026-10-28 08:00 — did Z**
+EOF
+cp "$sf" "$T/small.before"
+python3 -I "$tidy" --rotate --project "$repo" "$sf"
+cmp -s "$sf" "$T/small.before" || bad "small canonical file was rewritten"
+ok "small canonical file untouched"
+[ ! -e "$HOME/.claude/session-state/archive" ] || bad "archive created for small file"
+ok "no archive for small file"
+
+echo "# 3. the stub the dirty hook writes ('updated: never') views fine"
+printf -- '---\nupdated: never\nproject: %s\n---\n\n## Last done\nNot written yet.\n\n## In flight\nNothing.\n\n## Next\nNot written yet.\n\n## Blockers\nNone.\n' "$repo" > "$T/stub.md"
+v=$(python3 -I "$tidy" --view --project "$repo" "$T/stub.md") || bad "stub view exit"
+printf '%s' "$v" | grep -q 'Not written yet' || bad "stub view lost text"
+ok "stub view"
+
+echo "# 4. loose text blocks become dated bullets; newest block fills Next/Blockers"
+cat > "$T/loose.md" <<'EOF'
+updated: 2026-10-29T08:00:00Z
+Last done: (session one) first thing
+In flight: nothing
+Next: ask Raghav
+Blockers: billing
+
+updated: 2026-10-29T08:20:00Z
+Last done: (session two) second thing
+with a second line
+
+## Last done
+- **2026-10-27 — old bullet**
+EOF
+out=$(python3 -I "$tidy" --rotate --dry-run --project /x "$T/loose.md" 2>/dev/null)
+printf '%s' "$out" | grep -q '^- \*\*2026-10-29 08:20 — (session two) second thing with a second line' || bad "free block not converted"
+printf '%s' "$out" | grep -A1 '^## Next' | grep -q 'ask Raghav' || bad "Next not filled from newest block that has it"
+printf '%s' "$out" | grep -A1 '^## Blockers' | grep -q 'billing' || bad "Blockers not filled"
+first=$(printf '%s' "$out" | grep -m1 '^- ')
+case "$first" in *"08:20"*) ok "newest bullet first";; *) bad "order wrong: $first";; esac
+
+echo "# 5. lock held by another session: rotate exits 0 and changes nothing"
+cp "$T/loose.md" "$T/locked.md"; touch "$T/locked.md.lock"
+python3 -I "$tidy" --rotate --project /x "$T/locked.md" || bad "locked rotate exit code"
+cmp -s "$T/locked.md" "$T/loose.md" || bad "locked file changed"
+ok "lock respected"; rm -f "$T/locked.md.lock"
+
+echo "# 6. 6 parallel rotates on one big file: valid result, nothing lost"
+src1=${1:-}
+if [ -n "$src1" ]; then
+  cp "$src1" "$T/par.md"
+  for i in 1 2 3 4 5 6; do python3 -I "$tidy" --rotate --project /x "$T/par.md" & done; wait
+  grep -q '^## Last done' "$T/par.md" || bad "parallel result invalid"
+  n=$(grep -c '^## Archived' "$T/archive/par.md")
+  [ "$n" -ge 1 ] || bad "parallel: no archive section"
+  ok "parallel rotates: $n archive section(s), file $(wc -c <"$T/par.md") bytes"
+  rm -rf "$T/archive"
+fi
+
+echo "# 7. read hook injects the compact view, not the file"
+cp "${1:-$T/loose.md}" "$sf"
+out=$(cd "$repo" && printf '{"source":"startup"}' | bash "$HOME/.claude/hooks/session-state-read.sh")
+len=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.additionalContext' | wc -c)
+[ "$len" -gt 200 ] || bad "read hook output too small ($len)"
+[ "$len" -lt 20000 ] || bad "read hook output too big ($len)"
+printf '%s' "$out" | jq -r '.hookSpecificOutput.additionalContext' | grep -q '^## Next' || bad "read hook view lacks Next"
+ok "read hook injects $len chars (file is $(wc -c <"$sf") bytes)"
+out=$(cd "$repo" && printf '{"source":"compact"}' | bash "$HOME/.claude/hooks/session-state-read.sh")
+printf '%s' "$out" | grep -q 'Context was just compacted' || bad "compact note missing"
+ok "read hook after compaction still adds the compact note"
+
+echo "# 8. stop hook: updated big file gets rotated; stale file still blocks"
+marker="$HOME/.claude/session-state/.dirty-${slug}--abc"
+# marker one day old (the hook deletes markers older than 7 days), file newer than it
+touch -t "$(date -v-1d +%Y%m%d%H%M 2>/dev/null || date -d yesterday +%Y%m%d%H%M)" "$marker"; touch "$sf"
+before=$(wc -c <"$sf")
+out=$(printf '{"session_id":"abc","cwd":"%s","stop_hook_active":false}' "$repo" | bash "$HOME/.claude/hooks/session-state-stop.sh")
+[ -z "$out" ] || bad "stop hook blocked although file was updated: $out"
+after=$(wc -c <"$sf")
+if [ "$before" -gt 24576 ]; then [ "$after" -lt "$before" ] || bad "stop hook did not rotate ($before -> $after)"; ok "stop hook rotated $before -> $after"; else ok "stop hook let the turn end (small file)"; fi
+touch "$marker"; sleep 1; touch -t 202601010000 "$sf"   # marker newer than file
+out=$(printf '{"session_id":"abc","cwd":"%s","stop_hook_active":false}' "$repo" | bash "$HOME/.claude/hooks/session-state-stop.sh")
+printf '%s' "$out" | grep -q '"decision":"block"' || bad "stop hook did not block a stale file"
+ok "stop hook still blocks when the file is stale"
+
+echo "# 9. rotation keeps the file's old mtime, so other sessions are still asked for their notes"
+cp "${1:-$T/loose.md}" "$sf"; touch -t 202610280900 "$sf"
+newer="$HOME/.claude/session-state/.dirty-${slug}--other"; touch "$newer"   # other session worked after the file
+python3 -I "$tidy" --rotate --project "$repo" "$sf"
+[ "$newer" -nt "$sf" ] || bad "rotate bumped the file mtime; other sessions would skip their update"
+out=$(printf '{"session_id":"other","cwd":"%s","stop_hook_active":false}' "$repo" | bash "$HOME/.claude/hooks/session-state-stop.sh")
+printf '%s' "$out" | grep -q '"decision":"block"' || bad "other session not asked after rotation"
+ok "rotation keeps mtime; other session still asked"
+
+echo "# 10. stub 'updated: never' plus one loose block: header takes the block's timestamp"
+printf -- '---\nupdated: never\nproject: /x\n---\n\n## Last done\nNot written yet.\n\n## In flight\nNothing.\n\n## Next\nNot written yet.\n\n## Blockers\nNone.\n\nupdated: 2026-10-29T09:30:00Z\nLast done: first real entry\nNext: do the thing\n' > "$T/stubplus.md"
+out=$(python3 -I "$tidy" --rotate --dry-run --project /x "$T/stubplus.md" 2>/dev/null)
+printf '%s' "$out" | grep -q '^updated: 2026-10-29T09:30:00Z' || bad "header kept 'never': $(printf '%s' "$out" | head -3)"
+printf '%s' "$out" | grep -q 'first real entry' || bad "loose block lost"
+ok "stub + block: header updated"
+
+echo; echo "PASSED $pass checks, FAILED $fail. Throwaway HOME: $T"

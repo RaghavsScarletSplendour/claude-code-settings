@@ -24,7 +24,21 @@ statefile="$HOME/.claude/session-state/${slug}.md"
 input=$(cat 2>/dev/null || true)
 source=$(printf '%s' "$input" | jq -r '.source // ""' 2>/dev/null)
 
-body=$(cat "$statefile")
+# 2026-10-29 (W44 retro): the whole file used to go in. The two busiest files had
+# grown to 161 KB / 181 KB (40-45k tokens) and were pushed into every new session
+# and after every compaction, and two decisions were still lost at compactions.
+# Now only the compact view goes in: header, In flight, Next, Blockers, other
+# sections, and the newest 10 "Last done" entries. session-state-tidy.py builds it.
+tidy="$HOME/.claude/hooks/session-state-tidy.py"
+if [ -f "$tidy" ] && command -v python3 >/dev/null 2>&1; then
+  body=$(python3 -I "$tidy" --view --project "$mainrepo" "$statefile" 2>/dev/null)
+fi
+if [ -z "$body" ]; then
+  # fallback: the first 12 KB of the raw file, never the whole thing
+  body=$(head -c 12288 "$statefile")
+  [ "$(wc -c <"$statefile")" -gt 12288 ] && body="$body
+[... cut at 12 KB; the file is longer. Open it if you need older entries.]"
+fi
 
 updated_line=$(grep -m1 '^updated:' "$statefile" 2>/dev/null | sed 's/^updated: *//')
 age_note=""
