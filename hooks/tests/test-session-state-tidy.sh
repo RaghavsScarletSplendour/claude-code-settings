@@ -176,10 +176,11 @@ printf '%s' "$out" | grep -q 'first real entry' || bad "loose block lost"
 ok "stub + block: header updated"
 
 echo "# 11. a loose 'updated:' line inside a section with no key lines after it keeps every line"
-printf -- '---\nupdated: 2026-10-31T05:00:00Z\nproject: /x\n---\n\n(Rebuilt note before first heading)\n\n## Last done\n- **2026-10-31 — did X**\n\n## Review round 1\nupdated: 2026-10-31T18:53:39Z\n- Last done: PR 108 pushed\n- Next: Raghav decides\n- 2026-10-31: PR 108 MERGED\n- 2026-10-31: v62 LIVE\n' > "$T/loose-in-section.md"
+printf -- '---\nupdated: 2026-10-31T05:00:00Z\nproject: /x\n---\n\n(Rebuilt note before first heading)\n\n## Last done\n- **2026-10-31 — did X**\n\n## Review round 1 (subagent, 2026-10-31)\nupdated: 2026-10-31T18:53:39Z\n- Last done: PR 108 pushed\n- Next: Raghav decides\n- 2026-10-31: PR 108 MERGED\n- 2026-10-31: v62 LIVE\n' > "$T/loose-in-section.md"
 out=$(python3 -I "$tidy" --rotate --dry-run --project /x "$T/loose-in-section.md" 2>/dev/null)
 for k in "Rebuilt note" "PR 108 pushed" "Raghav decides" "PR 108 MERGED" "v62 LIVE"; do printf '%s' "$out" | grep -q "$k" || bad "lost: $k"; done
-ok "loose updated: inside a section loses nothing"
+printf '%s' "$out" | grep -q '^  - 2026-10-31: PR 108 MERGED' || bad "follow-up bullets not under the dated heading entry: $(printf '%s' "$out" | grep -n 'PR 108 MERGED' | head -2)"
+ok "loose updated: inside a section loses nothing; follow-up bullets stay with their heading"
 
 echo "# 12. paragraph-style Last done (bold date heads, undated follow-up paragraphs) stays visible and whole"
 printf -- '---\nupdated: 2026-10-26T05:45:00Z\nproject: /x\n---\n\n## Last done\n**2026-10-25: Skills audit.**\nRemoved 25 folders.\n\n**PREVIOUS (2026-09-29):**\n**2026-09-29: close-worktree run.**\nDid the safe subset.\n\n**NOT TOUCHED — real uncommitted code.**\n\n## Next\n- do B\n' > "$T/para.md"

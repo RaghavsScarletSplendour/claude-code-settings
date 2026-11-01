@@ -107,7 +107,6 @@ def parse(text):
                 continue
             blk = {"updated": m.group(1)}
             free.append(blk)
-            cur = None
             i += 1
             continue
         if blk is not None:
@@ -118,6 +117,13 @@ def parse(text):
                 i += 1
                 continue
             if ln.strip() == "":
+                i += 1
+                continue
+            if ln.startswith("- ") and cur is not None:
+                # a plain bullet after the key lines ends the block; it is
+                # section text again (e.g. "- 2026-10-31: PR 108 MERGED")
+                blk = None
+                cur[1].append(ln)
                 i += 1
                 continue
             # continuation line of the previous key; never drop text
