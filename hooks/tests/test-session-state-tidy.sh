@@ -175,4 +175,25 @@ printf '%s' "$out" | grep -q '^updated: 2026-10-29T09:30:00Z' || bad "header kep
 printf '%s' "$out" | grep -q 'first real entry' || bad "loose block lost"
 ok "stub + block: header updated"
 
+echo "# 11. a loose 'updated:' line inside a section with no key lines after it keeps every line"
+printf -- '---\nupdated: 2026-10-31T05:00:00Z\nproject: /x\n---\n\n(Rebuilt note before first heading)\n\n## Last done\n- **2026-10-31 — did X**\n\n## Review round 1\nupdated: 2026-10-31T18:53:39Z\n- Last done: PR 108 pushed\n- Next: Raghav decides\n- 2026-10-31: PR 108 MERGED\n- 2026-10-31: v62 LIVE\n' > "$T/loose-in-section.md"
+out=$(python3 -I "$tidy" --rotate --dry-run --project /x "$T/loose-in-section.md" 2>/dev/null)
+for k in "Rebuilt note" "PR 108 pushed" "Raghav decides" "PR 108 MERGED" "v62 LIVE"; do printf '%s' "$out" | grep -q "$k" || bad "lost: $k"; done
+ok "loose updated: inside a section loses nothing"
+
+echo "# 12. paragraph-style Last done (bold date heads, undated follow-up paragraphs) stays visible and whole"
+printf -- '---\nupdated: 2026-10-26T05:45:00Z\nproject: /x\n---\n\n## Last done\n**2026-10-25: Skills audit.**\nRemoved 25 folders.\n\n**PREVIOUS (2026-09-29):**\n**2026-09-29: close-worktree run.**\nDid the safe subset.\n\n**NOT TOUCHED — real uncommitted code.**\n\n## Next\n- do B\n' > "$T/para.md"
+out=$(python3 -I "$tidy" --view --project /x "$T/para.md")
+printf '%s' "$out" | grep -q 'Removed 25 folders' || bad "paragraph entry missing from view"
+printf '%s' "$out" | grep -q 'NOT TOUCHED' || bad "undated follow-up paragraph missing from view"
+first=$(printf '%s' "$out" | sed -n '/^## Last done/,$p' | sed -n 2p); case "$first" in *2026-10-25*) ;; *) bad "newest paragraph not first: $first";; esac
+n=$(python3 -I - "$tidy" "$T/para.md" <<'PY'
+import sys,importlib.util
+spec=importlib.util.spec_from_file_location("t",sys.argv[1]); t=importlib.util.module_from_spec(spec); spec.loader.exec_module(t)
+_,_,_,_,kept,arch=t.build(open(sys.argv[2]).read()); print(len(kept)+len(arch))
+PY
+)
+[ "$n" = 2 ] || bad "expected 2 entries, got $n (undated paragraph split off)"
+ok "paragraph-style Last done visible, 2 entries"
+
 echo; echo "PASSED $pass checks, FAILED $fail. Throwaway HOME: $T"

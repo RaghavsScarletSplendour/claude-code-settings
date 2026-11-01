@@ -38,7 +38,9 @@ ROTATE_AT = 24 * 1024     # bytes; stop hook rotates files bigger than this
 CORE = ["In flight", "Next", "Blockers"]
 TS_RE = re.compile(r"^updated:\s*(\S+)")
 HEAD_RE = re.compile(r"^## (.+?)\s*$")
-BULLET_DATE_RE = re.compile(r"^- \**\(?(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)")
+# an entry is a "- " bullet or a paragraph; either may open with a bold date,
+# optionally behind a "PREVIOUS (" marker the older paragraph style used
+BULLET_DATE_RE = re.compile(r"^(?:- )?\**(?:PREVIOUS \()?\(?(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)")
 FREE_KEYS = ("Last done:", "In flight:", "Next:", "Blockers:")
 
 
@@ -85,8 +87,18 @@ def parse(text):
             # The title-file form ("# title\n\nupdated: ...") with no block
             # keys after it is just the file's own timestamp.
             nxt = next((l for l in lines[i + 1:i + 3] if l.strip()), "")
-            if cur is None and not nxt.startswith(FREE_KEYS) and meta["updated"] is None and not free:
+            nxt_key = nxt.lstrip("- ").startswith(FREE_KEYS)
+            if cur is None and not nxt_key and meta["updated"] is None and not free:
                 meta["updated"] = m.group(1)
+                i += 1
+                continue
+            if not nxt_key:
+                # A timestamp with no "Last done:/Next:/..." lines after it is
+                # ordinary text of the current section, not a block. Keep it.
+                if cur is None:
+                    cur = ("Notes", [])
+                    sections.append(cur)
+                cur[1].append(ln)
                 i += 1
                 continue
             blk = {"updated": m.group(1)}
@@ -95,23 +107,29 @@ def parse(text):
             i += 1
             continue
         if blk is not None:
-            hit = next((k for k in FREE_KEYS if ln.startswith(k)), None)
+            bare = ln.lstrip("- ") if ln.startswith("- ") else ln   # "- Last done:" form
+            hit = next((k for k in FREE_KEYS if bare.startswith(k)), None)
             if hit:
-                blk[hit[:-1]] = ln[len(hit):].strip()
+                blk[hit[:-1]] = bare[len(hit):].strip()
                 i += 1
                 continue
             if ln.strip() == "":
                 i += 1
                 continue
-            # continuation line of the previous key
+            # continuation line of the previous key; never drop text
             last = [k for k in FREE_KEYS if k[:-1] in blk]
             if last:
                 blk[last[-1][:-1]] += " " + ln.strip()
+            else:
+                blk["Last done"] = ln.strip()
             i += 1
             continue
+        if cur is None and ln.strip():
+            # text before the first heading: keep it under its own heading
+            cur = ("Notes", [])
+            sections.append(cur)
         if cur is not None:
             cur[1].append(ln)
-        # else: preamble text with no heading (e.g. "updated:" before title) -> drop blanks
         i += 1
     return meta, sections, free
 
@@ -124,13 +142,22 @@ def ts_key(s):
 
 
 def bullets_of(lines):
-    """Group section lines into bullets (a bullet starts with '- ')."""
-    out = []
+    """Group section lines into entries: a '- ' bullet (continuation lines
+    attach to it, blank lines do not end it) or, for the older paragraph
+    style, a run of non-blank lines separated from the next by a blank line."""
+    out, para = [], False
     for ln in lines:
         if ln.startswith("- "):
-            out.append([ln])
-        elif out and ln.strip():
-            out[-1].append(ln)
+            out.append([ln]); para = False
+        elif not ln.strip():
+            if para:
+                para = False          # a blank line ends a paragraph entry
+        elif para or (out and out[-1][0].startswith("- ")):
+            out[-1].append(ln)        # continuation of the open bullet or paragraph
+        elif out and not out[-1][0].startswith("- ") and not BULLET_DATE_RE.match(ln):
+            out[-1].append(""); out[-1].append(ln); para = True   # undated paragraph: part of the entry before it
+        else:
+            out.append([ln]); para = True
     return ["\n".join(b) for b in out]
 
 
