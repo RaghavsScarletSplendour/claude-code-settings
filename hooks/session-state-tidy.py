@@ -38,6 +38,10 @@ ROTATE_AT = 24 * 1024     # bytes; stop hook rotates files bigger than this
 CORE = ["In flight", "Next", "Blockers"]
 TS_RE = re.compile(r"^updated:\s*(\S+)")
 HEAD_RE = re.compile(r"^## (.+?)\s*$")
+# a date (optional time) anywhere in a section heading: "## PR #980 MERGED (orchestrator, 2026-10-31)"
+HEAD_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}))?")
+# the one-line journal form: "**Update 2026-10-31T18:18:33Z (label):** Last done: ... Next: ..."
+UPDATE_RE = re.compile(r"^\*\*Update (\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}))?\S*\s*(?:\(([^)]*)\))?:\*\*\s*(.*)$")
 # an entry is a "- " bullet or a paragraph; either may open with a bold date,
 # optionally behind a "PREVIOUS (" marker the older paragraph style used
 BULLET_DATE_RE = re.compile(r"^(?:- )?\**(?:PREVIOUS \()?\(?(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)")
@@ -174,6 +178,31 @@ def build(text, keep=KEEP):
     core = {k: [] for k in CORE}
     others = []
     for h, body in sections:
+        # "**Update <ts> (<label>):** Last done: ... Next: ..." lines are journal
+        # entries whatever section they sit in; lift them out (and the bare
+        # "updated:" line some writers put right after each one)
+        rest, prev_was_update = [], False
+        for ln in body:
+            m = UPDATE_RE.match(ln)
+            if m:
+                d, hm, label, text = m.groups()
+                blk = {"updated": d + ("T" + hm if hm else "")}
+                parts = re.split(r"\s*(Last done:|In flight:|Next:|Blockers:)\s*", text)
+                if parts[0].strip():
+                    blk["Last done"] = parts[0].strip()
+                for k, v in zip(parts[1::2], parts[2::2]):
+                    blk[k[:-1]] = v.strip()
+                if label:
+                    blk["Last done"] = f"({label}) {blk.get('Last done', '')}".strip()
+                free.append(blk)
+                prev_was_update = True
+                continue
+            if prev_was_update and TS_RE.match(ln):
+                prev_was_update = False
+                continue
+            prev_was_update = False
+            rest.append(ln)
+        body = rest
         hl = h.lower()
         if hl.startswith("last done"):
             lastdone += bullets_of(body)
@@ -183,7 +212,17 @@ def build(text, keep=KEEP):
             core["Next"] += body
         elif hl.startswith("blockers"):
             core["Blockers"] += body
-        else:
+        elif HEAD_DATE_RE.search(h):
+            # a dated section ("## PR #980 MERGED (orchestrator, 2026-10-31)") is
+            # one Last-done entry: heading as the bullet, body as its text
+            d, hm = HEAD_DATE_RE.search(h).groups()
+            b = [l for l in body]
+            while b and not b[-1].strip():
+                b.pop()
+            while b and not b[0].strip():
+                b.pop(0)
+            lastdone.append("\n".join([f"- **{d}{(' ' + hm) if hm else ''} — {h}**"] + [("  " + l if l.strip() else "") for l in b]))
+        elif any(l.strip() for l in body):
             others.append((h, body))
     # free blocks -> dated bullets; the newest block fills empty core sections
     free_sorted = sorted(free, key=lambda b: ts_key(b.get("updated")))
@@ -222,7 +261,7 @@ def build(text, keep=KEEP):
     return meta, newest_ts, core, others, kept, archived
 
 
-def render(meta, newest_ts, core, others, kept, archive_name, project):
+def render(meta, newest_ts, core, others, kept, archive_name, project, omitted=()):
     out = ["---", f"updated: {newest_ts or 'never'}", f"project: {project}", "---", ""]
     for k in CORE:
         body = [l for l in core[k]]
@@ -231,14 +270,17 @@ def render(meta, newest_ts, core, others, kept, archive_name, project):
         while body and not body[-1].strip():
             body.pop()
         out += [f"## {k}"] + (body if body else ["Nothing."]) + [""]
+    out += [f"## Last done (newest {KEEP}; older entries in archive/{archive_name})"]
+    out += kept if kept else ["Not written yet."]
+    out.append("")
     for h, body in others:
         b = list(body)
         while b and not b[-1].strip():
             b.pop()
         out += [f"## {h}"] + b + [""]
-    out += [f"## Last done (newest {KEEP}; older entries in archive/{archive_name})"]
-    out += kept if kept else ["Not written yet."]
-    out.append("")
+    if omitted:
+        out += [f"(Not shown here, to stay under {VIEW_CAP} characters; open the file for them: "
+                + "; ".join(f"## {h}" for h in omitted) + ")", ""]
     return "\n".join(out)
 
 
@@ -293,9 +335,15 @@ def view(statefile):
     text = open(statefile, encoding="utf-8", errors="replace").read()
     meta, newest_ts, core, others, kept, archived = build(text)
     aname = os.path.basename(statefile)
-    body = render(meta, newest_ts, core, others, kept, aname, project_of(meta, statefile))
-    if archived:
-        body += f"\n({len(archived)} older 'Last done' entries are not shown here; the file still holds them until the next rotation.)\n"
+    proj = project_of(meta, statefile)
+    note = (f"\n({len(archived)} older 'Last done' entries are not shown here; the file still holds them until the next rotation.)\n"
+            if archived else "")
+    shown = list(others)
+    body = render(meta, newest_ts, core, shown, kept, aname, proj) + note
+    while len(body) > VIEW_CAP and shown:
+        shown.pop()           # leave out whole sections from the end, newest-first order kept
+        omitted = [h for h, _ in others[len(shown):]]
+        body = render(meta, newest_ts, core, shown, kept, aname, proj, omitted) + note
     if len(body) > VIEW_CAP:
         body = body[:VIEW_CAP] + f"\n[... cut at {VIEW_CAP} characters; open the file for the rest]\n"
     return body
