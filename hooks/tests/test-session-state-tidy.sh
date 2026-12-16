@@ -175,4 +175,64 @@ printf '%s' "$out" | grep -q '^updated: 2026-10-29T09:30:00Z' || bad "header kep
 printf '%s' "$out" | grep -q 'first real entry' || bad "loose block lost"
 ok "stub + block: header updated"
 
+echo "# 11. a loose 'updated:' line inside a section with no key lines after it keeps every line"
+printf -- '---\nupdated: 2026-10-31T05:00:00Z\nproject: /x\n---\n\n(Rebuilt note before first heading)\n\n## Last done\n- **2026-10-31 — did X**\n\n## Review round 1 (subagent, 2026-10-31)\nupdated: 2026-10-31T18:53:39Z\n- Last done: PR 108 pushed\n- Next: Raghav decides\n- 2026-10-31: PR 108 MERGED\n- 2026-10-31: v62 LIVE\n' > "$T/loose-in-section.md"
+out=$(python3 -I "$tidy" --rotate --dry-run --project /x "$T/loose-in-section.md" 2>/dev/null)
+for k in "Rebuilt note" "PR 108 pushed" "Raghav decides" "PR 108 MERGED" "v62 LIVE"; do printf '%s' "$out" | grep -q "$k" || bad "lost: $k"; done
+printf '%s' "$out" | grep -q '^  - 2026-10-31: PR 108 MERGED' || bad "follow-up bullets not under the dated heading entry: $(printf '%s' "$out" | grep -n 'PR 108 MERGED' | head -2)"
+ok "loose updated: inside a section loses nothing; follow-up bullets stay with their heading"
+
+echo "# 12. paragraph-style Last done (bold date heads, undated follow-up paragraphs) stays visible and whole"
+printf -- '---\nupdated: 2026-10-26T05:45:00Z\nproject: /x\n---\n\n## Last done\n**2026-10-25: Skills audit.**\nRemoved 25 folders.\n\n**PREVIOUS (2026-09-29):**\n**2026-09-29: close-worktree run.**\nDid the safe subset.\n\n**NOT TOUCHED — real uncommitted code.**\n\n## Next\n- do B\n' > "$T/para.md"
+out=$(python3 -I "$tidy" --view --project /x "$T/para.md")
+printf '%s' "$out" | grep -q 'Removed 25 folders' || bad "paragraph entry missing from view"
+printf '%s' "$out" | grep -q 'NOT TOUCHED' || bad "undated follow-up paragraph missing from view"
+first=$(printf '%s' "$out" | sed -n '/^## Last done/,$p' | sed -n 2p); case "$first" in *2026-10-25*) ;; *) bad "newest paragraph not first: $first";; esac
+n=$(python3 -I - "$tidy" "$T/para.md" <<'PY'
+import sys,importlib.util
+spec=importlib.util.spec_from_file_location("t",sys.argv[1]); t=importlib.util.module_from_spec(spec); spec.loader.exec_module(t)
+_,_,_,_,kept,arch=t.build(open(sys.argv[2]).read()); print(len(kept)+len(arch))
+PY
+)
+[ "$n" = 2 ] || bad "expected 2 entries, got $n (undated paragraph split off)"
+ok "paragraph-style Last done visible, 2 entries"
+
+echo "# 13. one-line '**Update <ts> (<label>):** Last done: ...' journal lines become dated entries, newest 10 kept"
+{ printf -- '---\nupdated: 2026-10-31T18:18:33Z\nproject: /x\n---\n'
+  for i in $(seq 10 30); do printf -- '**Update 2026-10-%02dT08:00:00Z (step %d):** Last done: did step %d. In flight: none. Next: step %d.\nupdated: 2026-10-%02dT08:00:00Z\n' $i $i $i $((i+1)) $i; done
+  printf -- '\n## Last done\nold text.\n\n## Next\n- carry on\n'; } > "$T/journal.md"
+out=$(python3 -I "$tidy" --view --project /x "$T/journal.md")
+n=$(printf '%s' "$out" | grep -c '^- \*\*2026-10-')
+[ "$n" = 10 ] || bad "expected 10 journal entries in view, got $n"
+printf '%s' "$out" | grep -q '^- \*\*2026-10-30 08:00 — (step 30) did step 30.\*\*  Next: step 31' || bad "journal line not converted: $(printf '%s' "$out" | grep -m1 '^- ')"
+printf '%s' "$out" | grep -q "older 'Last done' entries" || bad "no hidden-entries note"
+printf '%s' "$out" | grep -q '^updated: 2026-10-' || bad "bare updated: lines after journal lines leaked into the view"
+ok "journal lines -> 10 dated entries"
+
+echo "# 14. dated section headings ('## PR #980 MERGED (orchestrator, 2026-10-31)') are Last-done entries; a big file views under the cap"
+{ printf -- '---\nupdated: 2026-11-01T00:00:00Z\nproject: /x\n---\n\n## Next\n- merge\n\n'
+  for i in $(seq 60 -1 1); do printf -- '## PR #%d checked (orchestrator, 2026-10-%02dT%02d:00:00Z)\nLast done: audited PR %d, %s\nNext: merge it.\n\n' $i $((i%28+1)) $((i%24)) $i "$(head -c 400 /dev/zero | tr '\0' x)"; done
+  printf -- '## Standing rules\n- never force-push\n'; } > "$T/dated-heads.md"
+out=$(python3 -I "$tidy" --view --project /x "$T/dated-heads.md")
+[ "${#out}" -le 16200 ] || bad "view ${#out} chars over cap"
+printf '%s' "$out" | grep -q '^## Last done' || bad "Last done missing"
+printf '%s' "$out" | grep -q '^- \*\*2026-10-.* — PR #' || bad "dated heading not converted to an entry"
+printf '%s' "$out" | grep -q '^## Standing rules' || bad "undated section lost"
+printf '%s' "$out" | grep -q 'cut at' && bad "view was hard-cut"
+python3 -I "$tidy" --rotate --project /x "$T/dated-heads.md"
+[ "$(wc -c <"$T/dated-heads.md")" -lt 24576 ] || bad "rotate did not shrink a file made of dated sections"
+grep -q 'never force-push' "$T/dated-heads.md" || bad "undated section lost in rotate"
+grep -q 'PR 1,' "$T/archive/dated-heads.md" || bad "old dated section not archived"
+ok "dated sections -> entries, view ${#out} chars, rotate archives them"; rm -rf "$T/archive"
+
+echo "# 15. when undated sections alone exceed the cap, whole trailing sections are left out by name (no mid-text cut)"
+{ printf -- '---\nupdated: 2026-11-01T00:00:00Z\nproject: /x\n---\n\n## Next\n- go\n\n'
+  for n in Alpha Beta Gamma Delta Epsilon; do printf -- '## %s notes\n%s\n\n' $n "$(head -c 4000 /dev/zero | tr '\0' y)"; done; } > "$T/wide.md"
+out=$(python3 -I "$tidy" --view --project /x "$T/wide.md")
+[ "${#out}" -le 16200 ] || bad "view over cap: ${#out}"
+printf '%s' "$out" | grep -q '^## Alpha notes' || bad "first section missing"
+printf '%s' "$out" | grep -q 'Not shown here.*## Epsilon notes' || bad "omitted sections not named"
+printf '%s' "$out" | grep -q 'cut at' && bad "hard cut used"
+ok "trailing sections left out by name"
+
 echo; echo "PASSED $pass checks, FAILED $fail. Throwaway HOME: $T"

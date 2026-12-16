@@ -16,8 +16,11 @@ transcript="${1:?usage: retro-capture-worker.sh <transcript-path>}"
 extracted=$(jq -r '
   select(.type=="user" or .type=="assistant")
   | select(.isMeta != true)
+  | select(.isCompactSummary != true)
   | .message.content
-  | if type=="array" then ([.[] | select(.type=="text") | .text] | join("\n")) else empty end
+  | if type=="array" then ([.[] | select(.type=="text") | .text] | join("\n"))
+    elif type=="string" then .[0:2000]
+    else empty end
 ' "$transcript" 2>/dev/null | grep -vE '^(Base directory for this skill:|# /|Review target:|<|This session is being continued|Review this change for security vulnerabilities)')
 
 # Skip trivial/near-empty sessions — not worth a digest entry.

@@ -1,6 +1,6 @@
 ---
 description: Tear down a git worktree safely in any repo — refuse to destroy unmerged work, free its ports, remove the tree, delete the branch, prune. Never rm -rf.
-argument-hint: [worktree-name] [--force] [--and-merged-branches]
+argument-hint: [worktree-name] [--force]
 ---
 
 # /close-worktree
@@ -28,8 +28,17 @@ Works standalone: it does **not** assume the worktree was made by `/new-worktree
   If that resolves to the **main checkout**, stop, print `git worktree list`, and ask —
   never guess which one to delete, and never delete the main checkout.
 - `--force` — proceed despite dirty/unmerged work. State exactly what will be lost first.
-- `--and-merged-branches` — also delete local branches already merged into the default
-  branch (the "…and any local branches" half of the usual request).
+- There is no "close all" mode, on purpose (Raghav, 16 Dec 2026). Orchestrator chats keep
+  queue files, worker copies and local test setups in worktrees whose PR is already merged,
+  and an idle or archived chat does not show as open. Close worktrees one at a time, by name.
+
+## Sandbox (hit in ~21 closes, 2–12 Dec 2026)
+
+The sandbox lets a session write only inside its own folder. So these always fail inside it:
+`git worktree remove`, `git worktree prune`, `git branch -d/-D` (they write the main repo's
+`.git`), the `rm` of audit files in the main checkout, and `git fetch`. Run each of them
+outside the sandbox at once — do not try it inside first — and say so in one line. Run the
+read-only checks (step 1, step 2) inside the sandbox as usual.
 
 ## Steps
 
@@ -76,6 +85,16 @@ Works standalone: it does **not** assume the worktree was made by `/new-worktree
    If there IS real work, print exactly what would be lost — branch, commit subjects, dirty
    files — and ask. Do not soften this into "looks fine".
 
+   **Unsaved edits under `.claude/` are discarded without asking** (Raghav, 16 Dec 2026:
+   "discard ... dont ask me"). A session often edits a command or skill in its worktree
+   (PR #1130 close, 11 Dec: two uncommitted `.claude/` edits blocked the close). Name the
+   files in one line ("Discarded unsaved edits: .claude/commands/pr-audit.md"), then:
+   ```bash
+   git -C "$WT" checkout -- .claude/ && git -C "$WT" clean -fd -- .claude/
+   ```
+   Then run this step's check again. This applies only to `.claude/`: any other unsaved or
+   unpushed work still stops the close as above.
+
    **From here on, `$MAIN`, `$WT`, `$BR`, and `$DEFAULT` mean the concrete values you just
    resolved above — not a shell variable you expect to survive into a new command.** Each
    step below is its own fenced code block, and each one you run is a fresh shell with no
@@ -97,22 +116,89 @@ Works standalone: it does **not** assume the worktree was made by `/new-worktree
    done
    ```
 
-4. **Remove the tree — with `git worktree remove`, never `rm -rf`** (see the symlink trap):
+4. **Remove the tree — with `git worktree remove`, never `rm -rf`** (see the symlink trap).
+   First drop `/pr-audit`'s own untracked report if it was written *inside* the worktree —
+   `/pr-audit` writes `tasks/audit_<branch>.md` relative to its cwd, and an untracked file
+   makes `git worktree remove` refuse without `--force` (hit 2026-08-31, PR #617 audit: "step 4
+   said it would delete the file but didn't"). Only this exact pattern, only if untracked:
    ```bash
+   if [ -n "$WT" ]; then
+     for f in "$WT"/tasks/audit_*.md; do
+       [ -f "$f" ] || continue
+       git -C "$WT" ls-files --error-unmatch "$f" >/dev/null 2>&1 && continue   # tracked: leave it
+       rm "$f" && echo "removed untracked audit report $f"
+     done
+   fi
    git -C "$MAIN" worktree remove "$WT"      # --force ONLY if step 2 passed or --force was given
    git -C "$MAIN" worktree prune
    ```
 
-   **Also clean up a lingering `/pr-audit` report.** `/pr-audit` writes a report to
-   `tasks/audit_<branch>.md`. This file can survive worktree teardown and users otherwise have
-   to ask for its removal by hand. Check for it. Delete it
-   if present. Require `$MAIN` and `$BR` to be non-empty first — an empty value here just
-   makes the check silently useless (never destructive), but check anyway for clarity:
+   **Also clean up a lingering `/pr-audit` report — and never keep a copy.** `/pr-audit`
+   writes `tasks/audit_<branch>.md`, where `<branch>` has every `/` turned into `-`
+   (branch `feat/foo` → `audit_feat-foo.md`). The file can sit in the main checkout and
+   survive teardown. Raghav's standing rule: **audit reports are NOT saved.** Delete the
+   report, and do **not** copy any of its content to the scratchpad, `/tmp`, memory, shared
+   memory, or anywhere else. Plan no "save notes" step.
+
+   **Delete the audit memory note too, in full.** Do not ask, and move nothing out of it.
+   Read the PR number from each report **before** you delete the report (no report: use the
+   PR of this branch). Then list that PR's notes, `rm` each one, and remove its `MEMORY.md`
+   line. Touch no other PR's note. No PR number: delete no note, and say so.
+   **Another open chat on the same PR keeps its note.** Two audit chats can work on one PR
+   (12 Dec: two `pr-audit-1159-*` chats). Before the `rm`, check `list_sessions` for another
+   open chat whose cwd or title names this PR. If one exists, delete no note for this PR and
+   say which chat holds it.
+   ```bash
+   MEM="$HOME/.claude/projects/$(printf '%s' "$MAIN" | sed 's|[^A-Za-z0-9]|-|g')/memory"
+   ls "$MEM"/*pr<NUMBER>-*audit*.md 2>/dev/null
+   ```
+
+   Get the name right: use the **dash form**, and if the worktree was on a detached HEAD
+   (`$BR` is `HEAD`), use the remote branch that points at that commit instead. Run this
+   **before** step 4's `worktree remove` if you need `git -C "$WT"` to still work; otherwise
+   pass the branch name in by hand. Only delete **untracked** files:
    ```bash
    if [ -n "$MAIN" ] && [ -n "$BR" ]; then
-     AUDIT_FILE="$MAIN/tasks/audit_$BR.md"
-     [ -f "$AUDIT_FILE" ] && rm "$AUDIT_FILE" && echo "removed $AUDIT_FILE"
+     NAME="$BR"
+     if [ "$NAME" = "HEAD" ] && [ -d "$WT" ]; then
+       NAME=$(git -C "$WT" branch -r --points-at HEAD 2>/dev/null | grep -v ' -> ' | sed 's|^ *origin/||' | head -1)
+     fi
+     if [ -n "$NAME" ]; then
+       SAFE=$(printf '%s' "$NAME" | tr '/' '-')
+       for AUDIT_FILE in "$MAIN/tasks/audit_$SAFE.md" "$MAIN/tasks/audit_$NAME.md"; do
+         [ -f "$AUDIT_FILE" ] || continue
+         git -C "$MAIN" ls-files --error-unmatch "$AUDIT_FILE" >/dev/null 2>&1 && continue  # tracked: leave it
+         rm "$AUDIT_FILE" && echo "removed untracked audit report $AUDIT_FILE"
+       done
+     fi
    fi
+   ```
+   If a branch name cannot be found (detached HEAD with no remote branch), list the untracked
+   `$MAIN/tasks/audit_*.md` files and **ask** before deleting any — other open audits may own them.
+
+   **Remove the audit's throwaway databases too.** Use the same PR number as the audit note.
+   Match only the exact names `audit<PR>`, `audit<PR>_*` (databases) and `audit<PR>-*`
+   (containers). Never delete any other database. List other `audit*` leftovers and ask.
+   ```bash
+   PR=<NUMBER>
+   case "$PR" in
+     ''|*[!0-9]*) echo "no PR number - removing no audit database" ;;
+     *)
+       # 1. helper containers first: they hold the database open
+       docker ps -a --format '{{.Names}}' | grep -E "^audit${PR}-" | while IFS= read -r c; do
+         docker rm -f "$c" </dev/null && echo "removed audit container $c"
+       done
+       # 2. then the databases. dropdb has no --force, so a database in use stays.
+       docker ps --format '{{.Names}}' | grep '^supabase_db_' | while IFS= read -r server; do
+         docker exec "$server" psql -U postgres -d postgres -Atc \
+           "select datname from pg_database where datname ~ '^audit${PR}(_[a-z0-9_]+)?\$'" </dev/null |
+         while IFS= read -r db; do
+           docker exec "$server" dropdb -U postgres "$db" </dev/null \
+             && echo "dropped $db in $server" || echo "kept $db in $server (see the error)"
+         done
+       done
+       ;;
+   esac
    ```
 
    **Also stop any Docker containers still bound to this worktree's path** (local Supabase
@@ -162,13 +248,40 @@ Works standalone: it does **not** assume the worktree was made by `/new-worktree
    git -C "$MAIN" branch -d "$BR" || echo "branch '$BR' not merged — kept. Use -D only if you meant to discard it."
    ```
 
-6. **`--and-merged-branches` only** — clear the accumulated merged branches. List them and
-   get a yes before deleting:
+6. **Delete leftover merged branches — every run, without asking.** A leftover branch has
+   all its commits on the default branch on GitHub, no worktree has it checked out, **and no
+   open chat uses it** (orchestrator chats keep side branches). Local branches only: never
+   delete a branch on GitHub. Compare with `origin/$DEFAULT`, not the local copy, which is
+   often far behind. This also catches a branch that step 5 refused.
+
+   First call `list_sessions` (limit 500) for the open chats. Fill in both lists below from
+   it, then run the block as one command. If you cannot list the chats, delete nothing.
    ```bash
-   git -C "$MAIN" branch --merged "$DEFAULT" | grep -vE "^\*|^\s*$DEFAULT$" | xargs -r -n1 git -C "$MAIN" branch -d
+   KEEP=$(mktemp "${TMPDIR:-/tmp}/keep.XXXXXX")    # bare mktemp fails inside the sandbox
+   # one quoted word per open chat: its cwd. No here-documents: an indented end line breaks them.
+   for cwd in '<cwd of chat 1>' '<cwd of chat 2>'; do
+     case "$cwd" in */worktrees/*) f=${cwd##*/worktrees/}; echo "claude/${f%%/*}" ;; esac
+     # every branch that chat was ever on, from its transcripts
+     find "$HOME/.claude/projects/$(printf '%s' "$cwd" | sed 's|[^A-Za-z0-9]|-|g')" -maxdepth 1 \
+       -name '*.jsonl' -exec grep -ohE '"gitBranch":"[^"]+"' {} + 2>/dev/null | cut -d'"' -f4
+   done > "$KEEP"
+   [ -s "$KEEP" ] || { echo "no open-chat list — deleting no branches"; exit 1; }
+   # one quoted word per open chat: its branch
+   printf '%s\n' '<branch of chat 1>' '<branch of chat 2>' >> "$KEEP"
+   git -C "$MAIN" fetch --quiet origin "$DEFAULT" || echo "fetch failed — using the last known origin/$DEFAULT"
+   BASE="origin/$DEFAULT"
+   git -C "$MAIN" rev-parse --verify --quiet "$BASE" >/dev/null || BASE="$DEFAULT"
+   git -C "$MAIN" for-each-ref refs/heads --merged "$BASE" --format='%(refname:short)%09%(worktreepath)' \
+     | while IFS=$'\t' read -r name wtpath; do      # never call it `path`: zsh ties that to PATH
+         [ -z "$wtpath" ] || continue
+         case "$name" in "$DEFAULT"|main|master|staging) continue ;; esac
+         grep -qxF -- "$name" "$KEEP" && { echo "kept, an open chat uses it: $name"; continue; }
+         git -C "$MAIN" branch -D "$name"          # -D is safe: --merged "$BASE" already proved it
+       done
    ```
 
 7. **Report:** worktree removed (path) · branch deleted or kept-and-why · ports freed ·
+   audit report and audit note deleted (name them; confirm no copy was kept) · leftover branches deleted (count) ·
    worktrees remaining · branches remaining.
 
 ## Notes
