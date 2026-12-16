@@ -45,6 +45,18 @@ answers it unprompted.
    checks appear (bounded, ~5 min) before starting the watch. Tell the user in one line that
    you're watching and will report when it settles, then keep working or yield the turn.
 
+   **Old "skipping" rows are not a result.** Before `/ok-to-test`, the checks list shows
+   skipped runs from the earlier push. `--watch` sees them as done and exits at once. This
+   ended the watch early on PRs 1148, 1173 and 1177 (Dec 7–12). So:
+   - Note the head commit (`gh pr view <N> --json headRefOid`) and the time of the
+     `/ok-to-test` comment.
+   - Wait until a run exists for that commit, created after that time:
+     `gh run list --commit <sha> --json databaseId,createdAt,status`.
+   - Watch each run ID on its own line (`gh run watch <id> --exit-status`). Never join IDs into
+     one value: on PR 1163 that broke the watch.
+   - If the head commit changes while you watch, stop and say so. The approval and the runs
+     reset; the old result is not valid for the new commit.
+
 4. **One final report when it settles.** When the background watch exits:
    - **Green:** say so in one line, then answer the next question before it's asked:
      *"Migrations in this PR: none"* or list each migration file with where it must be
@@ -55,6 +67,24 @@ answers it unprompted.
      (`gh run view <run-id> --log-failed`), and give a one-paragraph diagnosis: what failed,
      whether it's the PR's fault or a flake, and the concrete next step. If it looks like a
      flake, say so and offer a single retry — don't silently rerun.
+   - **Red: is it this PR, or was main already red?** This comparison was done by hand in
+     about 24 audits (Dec 2–12). Do it the same way every time:
+     1. List the failed test names: `gh run view <run-id> --log-failed`.
+     2. Find the last 3–5 finished runs of the same workflow on main:
+        `gh run list --branch main --workflow <workflow> --status completed --limit 5`.
+     3. Label each failed test:
+        - **ALREADY RED ON MAIN** — the same test failed the same way in 2 or more main runs.
+        - **KNOWN FLAKE** — it is in the list below.
+        - **THIS PR** — not seen on main, or it touches the changed files.
+     4. Report a short table: test, label, the run IDs that prove it.
+     5. Re-run only KNOWN FLAKE gates, once (`gh run rerun <id> --failed`). If still red,
+        name the owner and give the evidence. Never re-run more than once.
+   - **Known flakes are kept per project, not here** (this skill is used in every repo). Look
+     for the repo's list before labeling: in jdjones-platform it is in
+     `.claude/commands/pr-audit.md` §4. No list in the repo → use only the two other labels.
+   - **Runs never start, or fail in the first seconds with a billing or spending-limit
+     message:** this is a GitHub billing block, not a test result. Say "GitHub billing block —
+     only you can fix it in GitHub settings". Do not report pass or fail. Do not wait for it.
 
 5. **Don't stop early.** "Check again" from the user means this skill failed. The background
    watch plus its completion notification is the contract: the user should be able to walk
@@ -64,7 +94,7 @@ answers it unprompted.
 
 - Plain language in reports: "the test robot", "green/failed", never raw CI jargon the user
   didn't use first (per global CLAUDE.md).
-- This skill watches and reports; it does not merge. Merging stays a human action unless the
-  user explicitly says to merge.
+- This skill watches and reports; it never merges. Raghav merges every PR himself on GitHub
+  (his rule, 16 Dec 2026). Do not offer to merge; end with "ready for you to merge" or not.
 - If the user asked to also apply migrations after merge, that is a prod-write path — the
   database-reviewer / prod-write-guard rules apply as usual.
